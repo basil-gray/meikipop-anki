@@ -7,7 +7,7 @@ import time
 
 from pynput import mouse
 
-from src.config.config import config, IS_LINUX, IS_MACOS, IS_WAYLAND
+from src.config.config import config, IS_LINUX, IS_MACOS, IS_WAYLAND, IS_WINDOWS
 
 if IS_LINUX:
     from Xlib import display as xlib_display
@@ -17,7 +17,15 @@ elif IS_MACOS:
     import Quartz
     from AppKit import NSEvent
 else:
+    import ctypes
     import keyboard
+
+    _GetAsyncKeyState = ctypes.windll.user32.GetAsyncKeyState
+    _GetAsyncKeyState.argtypes = [ctypes.c_int]
+    _GetAsyncKeyState.restype = ctypes.c_short
+
+    # virtual-key codes for the mouse buttons usable as shortcuts
+    _VK_MBUTTON, _VK_XBUTTON1, _VK_XBUTTON2 = 0x04, 0x05, 0x06
 
 
 logger = logging.getLogger(__name__)
@@ -155,16 +163,37 @@ class InputLoop(threading.Thread):
         self.scroll_dy = 0
         self.scroll_lock = threading.Lock()
         
-        # Track mouse button states
+        # Track mouse button states (only used where we listen for clicks, see below)
         self.mouse_buttons_pressed = set()
         self.mouse_button_lock = threading.Lock()
-        
-        # Start mouse listener for scroll and click events
-        self.mouse_listener = mouse.Listener(
-            on_scroll=self.on_scroll,
-            on_click=self.on_click
-        )
-        self.mouse_listener.start()
+
+        self.mouse_listener = None
+        self.mouse_listener_lock = threading.Lock()
+        if not IS_WINDOWS:
+            # Start mouse listener for scroll and click events
+            self.mouse_listener = mouse.Listener(
+                on_scroll=self.on_scroll,
+                on_click=self.on_click
+            )
+            self.mouse_listener.start()
+        # On Windows, pynput's listener is a low-level mouse hook: every mouse movement waits on
+        # a Python callback, so the cursor stutters whenever another thread holds the GIL
+        # (model loading, OCR...). Mouse buttons are polled with GetAsyncKeyState instead, and
+        # the scroll hook only runs while the popup is visible (see set_scroll_capture).
+
+    def set_scroll_capture(self, enabled: bool):
+        """Windows only: install the scroll hook while the popup is visible, remove it otherwise."""
+        if not IS_WINDOWS:
+            return
+        with self.mouse_listener_lock:
+            if enabled and self.mouse_listener is None:
+                with self.scroll_lock:
+                    self.scroll_dy = 0
+                self.mouse_listener = mouse.Listener(on_scroll=self.on_scroll)
+                self.mouse_listener.start()
+            elif not enabled and self.mouse_listener is not None:
+                self.mouse_listener.stop()
+                self.mouse_listener = None
 
     def on_click(self, x, y, button, pressed):
         with self.mouse_button_lock:
@@ -246,6 +275,13 @@ class InputLoop(threading.Thread):
             'mouse3': mouse.Button.middle,
         }
         
+        if IS_WINDOWS:
+            vk = {'mouse4': _VK_XBUTTON1, 'xbutton1': _VK_XBUTTON1,
+                  'mouse5': _VK_XBUTTON2, 'xbutton2': _VK_XBUTTON2,
+                  'middlemouse': _VK_MBUTTON, 'mouse3': _VK_MBUTTON}.get(key_lower)
+            if vk is not None:
+                return bool(_GetAsyncKeyState(vk) & 0x8000)
+
         if key_lower in mouse_button_map:
             with self.mouse_button_lock:
                 return mouse_button_map[key_lower] in self.mouse_buttons_pressed

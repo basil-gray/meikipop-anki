@@ -1987,6 +1987,7 @@ class Popup(QWidget):
             return
         self.hide()
         self.is_visible = False
+        self.input_loop.set_scroll_capture(False)
         QTimer.singleShot(50, lambda: self._release_lock_safely())  # prevent popup from being screenshotted
         self._restore_focus_on_mac()
 
@@ -2009,6 +2010,7 @@ class Popup(QWidget):
             self.raise_()
 
         self.is_visible = True
+        self.input_loop.set_scroll_capture(True)
 
     def reapply_settings(self):
         logger.debug("Popup: Re-applying settings and triggering font recalibration.")
