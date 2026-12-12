@@ -1,4 +1,5 @@
 # src/ocr/ocr.py
+import ast
 import importlib
 import inspect
 import logging
@@ -10,7 +11,8 @@ from typing import Dict, Type, Optional
 
 from src.config.config import config
 from src.ocr.interface import OcrProvider
-from src.ocr.providers.glensv2 import GoogleLensOcrV2
+
+DEFAULT_PROVIDER_NAME = "Google Lens"
 
 logger = logging.getLogger(__name__)  # Get the logger
 
@@ -20,7 +22,9 @@ class OcrProcessor(threading.Thread):
         self.shared_state = shared_state
         self.ocr_backend: Optional[OcrProvider] = None
 
-        self.available_providers = self._discover_providers()
+        # provider NAME -> module name; modules are only imported when a provider is used, so that
+        # e.g. onnxruntime isn't loaded at startup unless meikiocr is the selected provider
+        self.available_providers: Dict[str, str] = self._discover_providers()
         if not self.available_providers:
             logger.critical("No OCR providers found! The application cannot continue.")
             sys.exit(1)
@@ -57,9 +61,8 @@ class OcrProcessor(threading.Thread):
 
         if provider_name in self.available_providers:
             logger.info(f"Switching OCR provider to '{provider_name}'...")
-            provider_class = self.available_providers[provider_name]
             try:
-                self.ocr_backend = provider_class()
+                self.ocr_backend = self._get_provider_class(provider_name)()
                 logger.info(f"Successfully switched OCR provider to '{self.ocr_backend.NAME}'")
                 if config.auto_scan_mode:
                     self.shared_state.hit_scan_queue.put((True, None))
@@ -72,7 +75,7 @@ class OcrProcessor(threading.Thread):
 
     def _load_provider_from_config(self):
         configured_provider_name = config.ocr_provider
-        default_provider_name = GoogleLensOcrV2.NAME
+        default_provider_name = DEFAULT_PROVIDER_NAME
 
         provider_to_load_name = configured_provider_name
 
@@ -93,8 +96,16 @@ class OcrProcessor(threading.Thread):
 
         config.ocr_provider = provider_to_load_name
 
-        provider_class = self.available_providers[provider_to_load_name]
         try:
+            try:
+                provider_class = self._get_provider_class(provider_to_load_name)
+            except ImportError as e:
+                if provider_to_load_name == default_provider_name or default_provider_name not in self.available_providers:
+                    raise
+                logger.warning(f"Could not import OCR provider '{provider_to_load_name}': {e}. "
+                               f"Falling back to default provider '{default_provider_name}'.")
+                provider_to_load_name = config.ocr_provider = default_provider_name
+                provider_class = self._get_provider_class(provider_to_load_name)
             self.ocr_backend = provider_class()
             logger.info(f"Initialized OCR with '{self.ocr_backend.NAME}' provider.")
         except Exception as e:
@@ -102,27 +113,54 @@ class OcrProcessor(threading.Thread):
             self.ocr_backend = None
             sys.exit(1)
 
-    def _discover_providers(self) -> Dict[str, Type[OcrProvider]]:
-        providers: Dict[str, Type[OcrProvider]] = {}
+    def _get_provider_class(self, provider_name: str) -> Type[OcrProvider]:
+        module = importlib.import_module(self.available_providers[provider_name])
+        for _, obj_class in inspect.getmembers(module, inspect.isclass):
+            if (issubclass(obj_class, OcrProvider) and obj_class is not OcrProvider
+                    and not inspect.isabstract(obj_class) and obj_class.NAME == provider_name):
+                return obj_class
+        raise ImportError(f"No provider class named '{provider_name}' in {module.__name__}")
+
+    @staticmethod
+    def _read_provider_names(package_dir: Path) -> list:
+        """Finds `NAME = "..."` class attributes in a provider package without importing it."""
+        names = []
+        for py_file in package_dir.glob("*.py"):
+            try:
+                tree = ast.parse(py_file.read_text(encoding="utf-8"))
+            except (OSError, SyntaxError, UnicodeDecodeError):
+                continue
+            for node in tree.body:
+                if not isinstance(node, ast.ClassDef):
+                    continue
+                for stmt in node.body:
+                    if (isinstance(stmt, ast.Assign) and len(stmt.targets) == 1
+                            and isinstance(stmt.targets[0], ast.Name) and stmt.targets[0].id == "NAME"
+                            and isinstance(stmt.value, ast.Constant) and isinstance(stmt.value.value, str)):
+                        names.append(stmt.value.value)
+        return names
+
+    def _discover_providers(self) -> Dict[str, str]:
+        providers: Dict[str, str] = {}
         providers_path = Path(__file__).parent / "providers" if getattr(sys, 'frozen', True) else Path(
             sys._MEIPASS) / "src" / "ocr" / "providers"
 
         logger.debug(f"Scanning for providers in: {providers_path}")
         for subdir in providers_path.iterdir():
             if subdir.is_dir() and (subdir / "__init__.py").exists():
-                provider_name = subdir.name
-                try:
-                    module_name = f"src.ocr.providers.{provider_name}"
-                    provider_module = importlib.import_module(module_name)
-                    logger.debug(f"Found potential provider package: '{provider_name}'")
-
-                    for _, obj_class in inspect.getmembers(provider_module, inspect.isclass):
-                        if issubclass(obj_class,
-                                      OcrProvider) and obj_class is not OcrProvider and not inspect.isabstract(
-                            obj_class):
-                            providers[obj_class.NAME] = obj_class
-                            logger.debug(f" -> Discovered provider: '{obj_class.NAME}'")
-
-                except ImportError as e:
-                    logger.warning(f"Could not import or inspect provider '{provider_name}': {e}")
+                module_name = f"src.ocr.providers.{subdir.name}"
+                names = self._read_provider_names(subdir)
+                if not names:
+                    # couldn't find the name statically, fall back to importing the package
+                    try:
+                        provider_module = importlib.import_module(module_name)
+                    except ImportError as e:
+                        logger.warning(f"Could not import or inspect provider '{subdir.name}': {e}")
+                        continue
+                    names = [cls.NAME for _, cls in inspect.getmembers(provider_module, inspect.isclass)
+                             if issubclass(cls, OcrProvider) and cls is not OcrProvider
+                             and not inspect.isabstract(cls)]
+                for name in names:
+                    providers[name] = module_name
+                    logger.debug(f" -> Discovered provider: '{name}'")
         return providers

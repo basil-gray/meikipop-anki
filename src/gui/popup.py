@@ -11,13 +11,14 @@ from typing import List, Optional
 
 from PyQt6.QtCore import QTimer, QPoint, QSize, Qt, pyqtSignal, QRect
 from PyQt6.QtGui import QColor, QCursor, QFont, QFontMetrics, QFontInfo, QPainter
-from PyQt6.QtWidgets import QWidget, QVBoxLayout, QLabel, QFrame, QApplication, QScrollArea, QProgressBar
+from PyQt6.QtWidgets import QWidget, QVBoxLayout, QLabel, QFrame, QApplication, QScrollArea, QProgressBar, QMessageBox
 
 import re
 
 
-from src.config.config import config, MAX_DICT_ENTRIES, IS_MACOS
+from src.config.config import config, MAX_DICT_ENTRIES, IS_MACOS, IS_WAYLAND, IS_WINDOWS
 from src.dictionary.lookup import DictionaryEntry
+from src.gui.input import InputLoop
 from src.gui.magpie_manager import magpie_manager
 from src.gui.region_selector import RegionSelector
 from src.utils.pitch_renderer import render_pitch_html
@@ -30,7 +31,14 @@ if IS_MACOS:
     except ImportError:
         Quartz = None
 
+if IS_WINDOWS:
+    from src.gui import win_raw_input
+
 logger = logging.getLogger(__name__)
+
+# Keep the popup up this long after the cursor leaves a word, so moving across punctuation or the
+# gap between two OCR boxes doesn't hide and re-show it (and re-take the screen lock) every time.
+HIDE_GRACE_SECONDS = 0.15
 
 
 def group_frequency_tags(frequency_tags):
@@ -179,12 +187,14 @@ class SimpleLoadingBar(QWidget):
 class Popup(QWidget):
     # Signal for cross-thread Anki presence updates
     anki_presence_updated = pyqtSignal(str, bool)  # (dedup_key, is_present)
+    anki_error = pyqtSignal(str)  # message shown in an error dialog when mining fails
     
     def __init__(self, shared_state, input_loop):
         super().__init__()
         
         # Connect the signal for thread-safe UI updates
         self.anki_presence_updated.connect(self._on_anki_presence_updated)
+        self.anki_error.connect(self._show_anki_error_dialog)
         
         # Guard window for scroll isolation
         self.guard = ScrollGuard(self)
@@ -206,6 +216,7 @@ class Popup(QWidget):
         self.input_loop = input_loop
 
         self.is_visible = False
+        self._last_data_time = 0.0  # perf_counter() of the last tick that had something to show
         self.timer = QTimer(self)
         self.timer.timeout.connect(self.process_latest_data_loop)
         self.timer.start(10)
@@ -226,7 +237,8 @@ class Popup(QWidget):
         self.setWindowFlags(
             Qt.WindowType.FramelessWindowHint |
             Qt.WindowType.WindowStaysOnTopHint |
-            Qt.WindowType.Tool
+            Qt.WindowType.Tool |
+            Qt.WindowType.X11BypassWindowManagerHint
         )
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
         self.setStyleSheet("background: transparent;")
@@ -401,6 +413,14 @@ class Popup(QWidget):
             self.add_to_anki(manual_crop=True)
         elif url == "copy":
             self.copy_to_clipboard()
+
+    if IS_WINDOWS:
+        def nativeEvent(self, event_type, message):
+            # Wheel input registered in show_popup (Raw Input, see win_raw_input.py)
+            steps = win_raw_input.wheel_steps_from_msg(int(message))
+            if steps:
+                self.input_loop.on_scroll(0, 0, 0, steps)
+            return False, 0
 
     def wheelEvent(self, event):
         """
@@ -630,7 +650,25 @@ class Popup(QWidget):
 
 
 
+    def _show_anki_error_dialog(self, message: str):
+        self.loading_bar.hide()
+        box = QMessageBox(None)
+        box.setIcon(QMessageBox.Icon.Warning)
+        box.setWindowTitle("Mining failed")
+        box.setText(message)
+        box.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, True)
+        box.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, True)
+        box.open()
+        self._anki_error_box = box
+
     def _add_to_anki_thread(self, manual_crop_rect=None, context=None, entries=None):
+        try:
+            self._add_to_anki_thread_impl(manual_crop_rect, context, entries)
+        except Exception as e:
+            logger.exception("Unexpected error while adding note to Anki")
+            self.anki_error.emit(f"Mining failed: {e}")
+
+    def _add_to_anki_thread_impl(self, manual_crop_rect=None, context=None, entries=None):
         from src.dictionary.anki_client import AnkiClient
         import base64
         from io import BytesIO
@@ -640,6 +678,7 @@ class Popup(QWidget):
         model_name = config.anki_model_name
         if not anki.ping():
             logger.error("Anki is not connected")
+            self.anki_error.emit("Mining failed: could not connect to Anki. Is Anki running with AnkiConnect installed?")
             return
         logger.info("Anki add thread started")
 
@@ -648,6 +687,7 @@ class Popup(QWidget):
         entries = entries or self._latest_data
         if not entries:
             logger.warning("Anki add thread: no entries")
+            self.anki_error.emit("Mining failed: no dictionary entry available.")
             return
         
         entry = entries[0] # Use the first entry
@@ -996,6 +1036,7 @@ class Popup(QWidget):
         
         # Build Cloze fields
         # Find the word in the sentence to create cloze-style splits
+        idx = -1
         cloze_prefix = ""
         # Prefer the raw lookup string (what was actually on screen) over dictionary form
         raw_lookup_term = context.get("lookup_string", "")
@@ -1030,6 +1071,7 @@ class Popup(QWidget):
              
         cloze_body = lookup_term
         cloze_suffix = ""
+        cloze_body_formatted = f"<b><u>{cloze_body}</u></b>" if cloze_body else ""
 
         if lookup_term and sentence_clean:
             # We need to find the "OCR" version in the sentence to split,
@@ -1137,6 +1179,9 @@ class Popup(QWidget):
             else:
                 # Fallback if find fails (shouldn't happen if logic holds)
                  pass
+
+        sentence_value = (cloze_prefix + cloze_body_formatted + cloze_suffix) if (cloze_body and idx != -1) else sentence_clean
+        sentence_html = f'<span style="white-space: pre-line;">{sentence_value}</span>' if sentence_value else ""
         
         # Calculate Frequency Ranks
         # Parse frequency_tags like "JPDBv2㋕: 8143" - extract ONLY the number AFTER the colon
@@ -1172,7 +1217,7 @@ class Popup(QWidget):
             "Glossary First": glossary_first,
             "Glossary 1st Dict": glossary_1st_dict,
             "Glossary Brief": glossary_brief,
-            "Sentence": (cloze_prefix + cloze_body + cloze_suffix) if (cloze_body and idx != -1) else sentence_clean,
+            "Sentence": sentence_html,
             "Cloze Prefix": cloze_prefix,
             "Cloze Body": cloze_body,
             "Cloze Suffix": cloze_suffix,
@@ -1312,7 +1357,8 @@ class Popup(QWidget):
 
         if not fields:
              logger.warning("No fields mapped for Anki card creation. Aborting.")
-             self._show_status_message("Error: No fields mapped in settings", 3000)
+             QTimer.singleShot(0, lambda: self._show_status_message("Error: No fields mapped in settings", 3000))
+             self.anki_error.emit("Mining failed: no Anki fields are mapped in settings.")
              return
 
         # Create Note Object
@@ -1366,10 +1412,12 @@ class Popup(QWidget):
                  # If user sees status messages, then QTimer works? 
                  # But signal emit is definitely safe directly.
                  QTimer.singleShot(0, lambda: self._show_status_message("Failed to add note", 3000))
+                 self.anki_error.emit("Mining failed: Anki did not create the note.")
         except Exception as e:
             logger.error(f"Failed to add note: {e}")
             err_msg = str(e)
             QTimer.singleShot(0, lambda: self._show_status_message(f"Error: {err_msg}", 3000))
+            self.anki_error.emit(f"Mining failed: {err_msg}")
 
     def copy_to_clipboard(self):
         logger.info("Copy to clipboard clicked")
@@ -1514,40 +1562,50 @@ class Popup(QWidget):
             self._last_latest_data = latest_data
             self._last_latest_context = latest_context
 
-            if self._latest_data and self.input_loop.is_virtual_hotkey_down():
-                self.show_popup()
-                
-                # Check for shortcuts
-                anki_pressed = self.input_loop.is_key_pressed(config.shortcut_add_to_anki)
-                if anki_pressed and not self.anki_shortcut_was_pressed:
-                    self.add_to_anki(manual_crop=True)
-                self.anki_shortcut_was_pressed = anki_pressed
+            has_data = bool(latest_data)
+            now = time.perf_counter()
+            if has_data:
+                self._last_data_time = now
+            in_grace = self.is_visible and (now - self._last_data_time) < HIDE_GRACE_SECONDS
 
-                copy_pressed = self.input_loop.is_key_pressed(config.shortcut_copy_text)
-                if copy_pressed and not self.copy_shortcut_was_pressed:
-                    self.copy_to_clipboard()
-                self.copy_shortcut_was_pressed = copy_pressed
+            if (has_data or in_grace) and self.input_loop.is_virtual_hotkey_down():
+                self.show_popup()  # may not take effect this tick if a screenshot holds the screen lock
+
+                if not (has_data and self.is_visible):
+                    # brief miss between words (popup stays as it is), or not shown yet
+                    self.input_loop.get_and_reset_scroll_delta()
+                else:
+                    # Check for shortcuts
+                    anki_pressed = self.input_loop.is_key_pressed(config.shortcut_add_to_anki)
+                    if anki_pressed and not self.anki_shortcut_was_pressed:
+                        self.add_to_anki(manual_crop=True)
+                    self.anki_shortcut_was_pressed = anki_pressed
+
+                    copy_pressed = self.input_loop.is_key_pressed(config.shortcut_copy_text)
+                    if copy_pressed and not self.copy_shortcut_was_pressed:
+                        self.copy_to_clipboard()
+                    self.copy_shortcut_was_pressed = copy_pressed
 
 
-                
-                # Handle scrolling (manual input hook)
-                scroll_delta = self.input_loop.get_and_reset_scroll_delta()
-                if scroll_delta != 0:
-                    scrollbar = self.scroll_area.verticalScrollBar()
-                    # dy is usually 1 or -1 for one notch. In pixels, maybe 30 or 60?
-                    # Negative dy (scroll down) should increase value? 
-                    # pynput: dy > 0 is up, dy < 0 is down.
-                    # Scrollbar: val=0 is top. Increase to scroll down.
-                    # So negative dy -> positive change in scrollbar value (technically scrollbar "value" is position of top)
-                    # wait, dy=1 usually means "scroll up" (content moves down).
-                    # If I scroll wheel DOWN, dy is -1. I want to see lower content.
-                    # Scrollbar value must INCREASE.
-                    # So subtract dy * step?
-                    # - (-1) * 60 = +60. correct.
-                    step = 60
-                    new_val = scrollbar.value() - int(scroll_delta * step)
-                    scrollbar.setValue(new_val)
-                    
+
+                    # Handle scrolling (manual input hook)
+                    scroll_delta = self.input_loop.get_and_reset_scroll_delta()
+                    if scroll_delta != 0:
+                        scrollbar = self.scroll_area.verticalScrollBar()
+                        # dy is usually 1 or -1 for one notch. In pixels, maybe 30 or 60?
+                        # Negative dy (scroll down) should increase value? 
+                        # pynput: dy > 0 is up, dy < 0 is down.
+                        # Scrollbar: val=0 is top. Increase to scroll down.
+                        # So negative dy -> positive change in scrollbar value (technically scrollbar "value" is position of top)
+                        # wait, dy=1 usually means "scroll up" (content moves down).
+                        # If I scroll wheel DOWN, dy is -1. I want to see lower content.
+                        # Scrollbar value must INCREASE.
+                        # So subtract dy * step?
+                        # - (-1) * 60 = +60. correct.
+                        step = 60
+                        new_val = scrollbar.value() - int(scroll_delta * step)
+                        scrollbar.setValue(new_val)
+
             else:
                 self.hide_popup()
                 # Clear accumulated scroll when not active to prevent jump on next show
@@ -1576,8 +1634,13 @@ class Popup(QWidget):
         else:
             self._anki_presence_status = None
 
-        mouse_pos = QCursor.pos()
-        self.move_to(mouse_pos.x(), mouse_pos.y())
+        if IS_WAYLAND:
+            # Qt (via XWayland) can't see the pointer over native Wayland windows
+            self.move_to(*InputLoop.get_mouse_pos())
+        else:
+            # move_to expects Qt's logical coordinates; pynput gives physical pixels on scaled Windows displays
+            mouse_pos = QCursor.pos()
+            self.move_to(mouse_pos.x(), mouse_pos.y())
 
     def _calculate_content_and_size_char_count(self, entries: Optional[List[DictionaryEntry]]) -> tuple[
         Optional[str], Optional[QSize]]:
@@ -1950,6 +2013,8 @@ class Popup(QWidget):
             return
         self.hide()
         self.is_visible = False
+        if IS_WINDOWS:
+            win_raw_input.stop_mouse_capture()
         QTimer.singleShot(50, lambda: self._release_lock_safely())  # prevent popup from being screenshotted
         self._restore_focus_on_mac()
 
@@ -1962,8 +2027,10 @@ class Popup(QWidget):
         # logger.debug(f"show_popup triggered while visibility:{self.is_visible}")
         if self.is_visible:
             return
-        logger.debug("show_popup acquiring lock...")
-        self.shared_state.screen_lock.acquire()
+        # Don't block the GUI thread while a screenshot is being taken: try again next tick.
+        if not self.shared_state.screen_lock.acquire(blocking=False):
+            logger.debug("show_popup: screen lock busy, retrying next tick")
+            return
         logger.debug("...successfully acquired lock by show_popup")
 
         self._store_active_window_on_mac()
@@ -1972,6 +2039,11 @@ class Popup(QWidget):
             self.raise_()
 
         self.is_visible = True
+        if IS_WINDOWS:
+            with self.input_loop.scroll_lock:
+                self.input_loop.scroll_dy = 0
+            if not win_raw_input.start_mouse_capture(int(self.winId())):
+                logger.warning("Could not register for raw mouse input; scrolling the popup with the wheel won't work.")
 
     def reapply_settings(self):
         logger.debug("Popup: Re-applying settings and triggering font recalibration.")

@@ -5,7 +5,7 @@ import sys
 from PyQt6.QtGui import QIcon, QAction, QActionGroup
 from PyQt6.QtWidgets import QSystemTrayIcon, QMenu, QApplication
 
-from src.config.config import APP_NAME, config
+from src.config.config import APP_NAME, config, IS_WAYLAND
 from src.gui.settings_dialog import SettingsDialog
 from src.ocr.ocr import OcrProcessor
 
@@ -100,14 +100,12 @@ class TrayIcon(QSystemTrayIcon):
         self.scan_area_action_group.addAction(region_action)
         self.scan_area_actions.append(region_action)
 
-        for i, res in enumerate(self.screen_manager.get_screens()):
-            action = scan_area_menu.addAction(f"Screen {i} ({res['width']}x{res['height']})")
-            action.setCheckable(True)
-            action.setData(i)
-            self.scan_area_action_group.addAction(action)
-            self.scan_area_actions.append(action)
-
-        self.update_scan_area_check()
+        self.scan_area_menu = scan_area_menu
+        self._rebuild_screen_actions()
+        if not IS_WAYLAND:
+            # Screens can change while running (resolution, monitors plugged in or out), so relist them on open.
+            # Skipped on Wayland: listing grabs a screencast frame, and the shim only ever reports one screen.
+            scan_area_menu.aboutToShow.connect(self._rebuild_screen_actions)
 
         self.menu.addSeparator()
 
@@ -141,6 +139,22 @@ class TrayIcon(QSystemTrayIcon):
         else:
             # App is inactive/paused
             self.setIcon(self.icon_inactive)
+
+    def _rebuild_screen_actions(self):
+        for action in self.scan_area_actions[1:]:  # keep 'Custom Region'
+            self.scan_area_action_group.removeAction(action)
+            self.scan_area_menu.removeAction(action)
+            action.deleteLater()
+        del self.scan_area_actions[1:]
+
+        for i, res in enumerate(self.screen_manager.get_screens()):
+            action = self.scan_area_menu.addAction(f"Screen {i} ({res['width']}x{res['height']})")
+            action.setCheckable(True)
+            action.setData(i)
+            self.scan_area_action_group.addAction(action)
+            self.scan_area_actions.append(action)
+
+        self.update_scan_area_check()
 
     def update_scan_area_check(self):
         current_region = config.scan_region

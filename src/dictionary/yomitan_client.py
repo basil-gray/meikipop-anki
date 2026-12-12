@@ -12,11 +12,14 @@ class YomitanClient:
     def __init__(self, api_url: str):
         self.api_url = api_url.rstrip('/')
         self.enabled = False
+        # Reuse one keep-alive connection instead of opening a new one per lookup (roughly halves latency).
+        # Only the Lookup thread uses this client.
+        self.session = requests.Session()
         # Simple check if API is reachable (optional, or rely on config)
         
     def check_connection(self) -> bool:
         try:
-            r = requests.post(f"{self.api_url}/yomitanVersion", timeout=1)
+            r = self.session.post(f"{self.api_url}/yomitanVersion", timeout=1)
             return r.status_code == 200
         except:
             return False
@@ -28,7 +31,7 @@ class YomitanClient:
         """
         entries = []
         try:
-            response = requests.post(
+            response = self.session.post(
                 f"{self.api_url}/termEntries", 
                 json={"term": term}, 
                 timeout=2
