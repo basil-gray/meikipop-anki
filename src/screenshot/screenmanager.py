@@ -17,12 +17,14 @@ else:
 
 logger = logging.getLogger(__name__) # Get the logger
 
-# todo doesnt work when monitors change
 class ScreenManager(threading.Thread):
     def __init__(self, shared_state):
         super().__init__(daemon=True, name="ScreenManager")
         self.shared_state = shared_state
         self.monitor = None
+        # Index into mss monitors when scanning a whole screen (0 = all screens), None for a custom region
+        self.screen_index = None
+        self._screen_missing_warned = False
         self.last_ocr_put_time = 0.0
         self.last_screenshot = None
         if config.scan_region == "region":
@@ -81,13 +83,35 @@ class ScreenManager(threading.Thread):
 
     def take_screenshot(self):
         with mss.mss() as sct:
+            screen_index = self.screen_index
+            if screen_index is not None:
+                # Look the screen up on every capture, so resolution, layout and monitor changes are picked up.
+                # self.monitor stays the geometry of the last capture, which is what hit scan normalizes against.
+                self.monitor = self._resolve_screen(sct, screen_index)
             sct_img = sct.grab(self.monitor)
             return sct_img
+
+    def _resolve_screen(self, sct, screen_index):
+        monitors = sct.monitors
+        if screen_index < len(monitors):
+            self._screen_missing_warned = False
+            monitor = monitors[screen_index]
+        else:
+            if not self._screen_missing_warned:
+                logger.warning(f"Screen {screen_index} is no longer available, scanning all screens (screen 0) until it returns.")
+                self._screen_missing_warned = True
+            monitor = monitors[0]
+        monitor = {"top": monitor["top"], "left": monitor["left"],
+                   "width": monitor["width"], "height": monitor["height"]}
+        if self.monitor is not None and monitor != self.monitor:
+            logger.info(f"Screen {screen_index} geometry changed: {self.monitor} -> {monitor}")
+        return monitor
 
     def set_scan_region(self):
         scan_rect = RegionSelector.get_region()
         if scan_rect:
             logger.info(f"Set scan area to region {scan_rect}")
+            self.screen_index = None
             self.monitor = {"top": scan_rect.y(), "left": scan_rect.x(), "width": scan_rect.width(),
                             "height": scan_rect.height()}
             config.custom_region = f"{scan_rect.x()},{scan_rect.y()},{scan_rect.width()},{scan_rect.height()}"
@@ -105,17 +129,17 @@ class ScreenManager(threading.Thread):
         except ValueError:
             return False
         logger.info(f"Using saved custom region {config.custom_region}")
+        self.screen_index = None
         self.monitor = {"top": top, "left": left, "width": width, "height": height}
         return True
 
     def set_scan_screen(self, screen_index):
         logger.info(f"Set scan area to screen {screen_index}")
         with mss.mss() as sct:
-            if screen_index < len(sct.monitors):
-                logger.info(f"Set scan area to screen {screen_index}")
-                self.monitor = sct.monitors[screen_index]
-            else:
-                logger.error(f"Cannot set scan screen: index {screen_index} is out of bounds.")
+            self._screen_missing_warned = False
+            # Falls back to all screens if the index is out of range, and switches back once that screen exists
+            self.monitor = self._resolve_screen(sct, screen_index)
+            self.screen_index = screen_index
 
     def get_scan_geometry(self):
         if not self.monitor:
