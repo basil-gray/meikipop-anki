@@ -168,7 +168,6 @@ class InputLoop(threading.Thread):
         self.mouse_button_lock = threading.Lock()
 
         self.mouse_listener = None
-        self.mouse_listener_lock = threading.Lock()
         if not IS_WINDOWS:
             # Start mouse listener for scroll and click events
             self.mouse_listener = mouse.Listener(
@@ -178,22 +177,9 @@ class InputLoop(threading.Thread):
             self.mouse_listener.start()
         # On Windows, pynput's listener is a low-level mouse hook: every mouse movement waits on
         # a Python callback, so the cursor stutters whenever another thread holds the GIL
-        # (model loading, OCR...). Mouse buttons are polled with GetAsyncKeyState instead, and
-        # the scroll hook only runs while the popup is visible (see set_scroll_capture).
-
-    def set_scroll_capture(self, enabled: bool):
-        """Windows only: install the scroll hook while the popup is visible, remove it otherwise."""
-        if not IS_WINDOWS:
-            return
-        with self.mouse_listener_lock:
-            if enabled and self.mouse_listener is None:
-                with self.scroll_lock:
-                    self.scroll_dy = 0
-                self.mouse_listener = mouse.Listener(on_scroll=self.on_scroll)
-                self.mouse_listener.start()
-            elif not enabled and self.mouse_listener is not None:
-                self.mouse_listener.stop()
-                self.mouse_listener = None
+        # (model loading, OCR, popup rendering...). Mouse buttons are polled with GetAsyncKeyState
+        # instead, and the popup reads the wheel through Raw Input while it is visible
+        # (see src/gui/win_raw_input.py), feeding it into on_scroll.
 
     def on_click(self, x, y, button, pressed):
         with self.mouse_button_lock:

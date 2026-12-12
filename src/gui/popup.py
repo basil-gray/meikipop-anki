@@ -16,7 +16,7 @@ from PyQt6.QtWidgets import QWidget, QVBoxLayout, QLabel, QFrame, QApplication, 
 import re
 
 
-from src.config.config import config, MAX_DICT_ENTRIES, IS_MACOS, IS_WAYLAND
+from src.config.config import config, MAX_DICT_ENTRIES, IS_MACOS, IS_WAYLAND, IS_WINDOWS
 from src.dictionary.lookup import DictionaryEntry
 from src.gui.input import InputLoop
 from src.gui.magpie_manager import magpie_manager
@@ -31,7 +31,14 @@ if IS_MACOS:
     except ImportError:
         Quartz = None
 
+if IS_WINDOWS:
+    from src.gui import win_raw_input
+
 logger = logging.getLogger(__name__)
+
+# Keep the popup up this long after the cursor leaves a word, so moving across punctuation or the
+# gap between two OCR boxes doesn't hide and re-show it (and re-take the screen lock) every time.
+HIDE_GRACE_SECONDS = 0.15
 
 
 def group_frequency_tags(frequency_tags):
@@ -209,6 +216,7 @@ class Popup(QWidget):
         self.input_loop = input_loop
 
         self.is_visible = False
+        self._last_data_time = 0.0  # perf_counter() of the last tick that had something to show
         self.timer = QTimer(self)
         self.timer.timeout.connect(self.process_latest_data_loop)
         self.timer.start(10)
@@ -405,6 +413,14 @@ class Popup(QWidget):
             self.add_to_anki(manual_crop=True)
         elif url == "copy":
             self.copy_to_clipboard()
+
+    if IS_WINDOWS:
+        def nativeEvent(self, event_type, message):
+            # Wheel input registered in show_popup (Raw Input, see win_raw_input.py)
+            steps = win_raw_input.wheel_steps_from_msg(int(message))
+            if steps:
+                self.input_loop.on_scroll(0, 0, 0, steps)
+            return False, 0
 
     def wheelEvent(self, event):
         """
@@ -1546,40 +1562,50 @@ class Popup(QWidget):
             self._last_latest_data = latest_data
             self._last_latest_context = latest_context
 
-            if self._latest_data and self.input_loop.is_virtual_hotkey_down():
-                self.show_popup()
-                
-                # Check for shortcuts
-                anki_pressed = self.input_loop.is_key_pressed(config.shortcut_add_to_anki)
-                if anki_pressed and not self.anki_shortcut_was_pressed:
-                    self.add_to_anki(manual_crop=True)
-                self.anki_shortcut_was_pressed = anki_pressed
+            has_data = bool(latest_data)
+            now = time.perf_counter()
+            if has_data:
+                self._last_data_time = now
+            in_grace = self.is_visible and (now - self._last_data_time) < HIDE_GRACE_SECONDS
 
-                copy_pressed = self.input_loop.is_key_pressed(config.shortcut_copy_text)
-                if copy_pressed and not self.copy_shortcut_was_pressed:
-                    self.copy_to_clipboard()
-                self.copy_shortcut_was_pressed = copy_pressed
+            if (has_data or in_grace) and self.input_loop.is_virtual_hotkey_down():
+                self.show_popup()  # may not take effect this tick if a screenshot holds the screen lock
+
+                if not (has_data and self.is_visible):
+                    # brief miss between words (popup stays as it is), or not shown yet
+                    self.input_loop.get_and_reset_scroll_delta()
+                else:
+                    # Check for shortcuts
+                    anki_pressed = self.input_loop.is_key_pressed(config.shortcut_add_to_anki)
+                    if anki_pressed and not self.anki_shortcut_was_pressed:
+                        self.add_to_anki(manual_crop=True)
+                    self.anki_shortcut_was_pressed = anki_pressed
+
+                    copy_pressed = self.input_loop.is_key_pressed(config.shortcut_copy_text)
+                    if copy_pressed and not self.copy_shortcut_was_pressed:
+                        self.copy_to_clipboard()
+                    self.copy_shortcut_was_pressed = copy_pressed
 
 
-                
-                # Handle scrolling (manual input hook)
-                scroll_delta = self.input_loop.get_and_reset_scroll_delta()
-                if scroll_delta != 0:
-                    scrollbar = self.scroll_area.verticalScrollBar()
-                    # dy is usually 1 or -1 for one notch. In pixels, maybe 30 or 60?
-                    # Negative dy (scroll down) should increase value? 
-                    # pynput: dy > 0 is up, dy < 0 is down.
-                    # Scrollbar: val=0 is top. Increase to scroll down.
-                    # So negative dy -> positive change in scrollbar value (technically scrollbar "value" is position of top)
-                    # wait, dy=1 usually means "scroll up" (content moves down).
-                    # If I scroll wheel DOWN, dy is -1. I want to see lower content.
-                    # Scrollbar value must INCREASE.
-                    # So subtract dy * step?
-                    # - (-1) * 60 = +60. correct.
-                    step = 60
-                    new_val = scrollbar.value() - int(scroll_delta * step)
-                    scrollbar.setValue(new_val)
-                    
+
+                    # Handle scrolling (manual input hook)
+                    scroll_delta = self.input_loop.get_and_reset_scroll_delta()
+                    if scroll_delta != 0:
+                        scrollbar = self.scroll_area.verticalScrollBar()
+                        # dy is usually 1 or -1 for one notch. In pixels, maybe 30 or 60?
+                        # Negative dy (scroll down) should increase value? 
+                        # pynput: dy > 0 is up, dy < 0 is down.
+                        # Scrollbar: val=0 is top. Increase to scroll down.
+                        # So negative dy -> positive change in scrollbar value (technically scrollbar "value" is position of top)
+                        # wait, dy=1 usually means "scroll up" (content moves down).
+                        # If I scroll wheel DOWN, dy is -1. I want to see lower content.
+                        # Scrollbar value must INCREASE.
+                        # So subtract dy * step?
+                        # - (-1) * 60 = +60. correct.
+                        step = 60
+                        new_val = scrollbar.value() - int(scroll_delta * step)
+                        scrollbar.setValue(new_val)
+
             else:
                 self.hide_popup()
                 # Clear accumulated scroll when not active to prevent jump on next show
@@ -1987,7 +2013,8 @@ class Popup(QWidget):
             return
         self.hide()
         self.is_visible = False
-        self.input_loop.set_scroll_capture(False)
+        if IS_WINDOWS:
+            win_raw_input.stop_mouse_capture()
         QTimer.singleShot(50, lambda: self._release_lock_safely())  # prevent popup from being screenshotted
         self._restore_focus_on_mac()
 
@@ -2000,8 +2027,10 @@ class Popup(QWidget):
         # logger.debug(f"show_popup triggered while visibility:{self.is_visible}")
         if self.is_visible:
             return
-        logger.debug("show_popup acquiring lock...")
-        self.shared_state.screen_lock.acquire()
+        # Don't block the GUI thread while a screenshot is being taken: try again next tick.
+        if not self.shared_state.screen_lock.acquire(blocking=False):
+            logger.debug("show_popup: screen lock busy, retrying next tick")
+            return
         logger.debug("...successfully acquired lock by show_popup")
 
         self._store_active_window_on_mac()
@@ -2010,7 +2039,11 @@ class Popup(QWidget):
             self.raise_()
 
         self.is_visible = True
-        self.input_loop.set_scroll_capture(True)
+        if IS_WINDOWS:
+            with self.input_loop.scroll_lock:
+                self.input_loop.scroll_dy = 0
+            if not win_raw_input.start_mouse_capture(int(self.winId())):
+                logger.warning("Could not register for raw mouse input; scrolling the popup with the wheel won't work.")
 
     def reapply_settings(self):
         logger.debug("Popup: Re-applying settings and triggering font recalibration.")
